@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Soma Quiz Info Panel
 // @namespace    soma-quiz-info
-// @version      2.2
-// @description  Shows info about the current Soma quiz question in a minimizable, draggable window, with optional (off by default) auto-fill, auto-submit, auto-next and turbo
+// @version      2.5
+// @description  Shows info about the current Soma quiz question in a minimizable, draggable window, with optional (off by default) auto-fill, auto-submit, auto-next, turbo, and a submit-delay slider
 // @match        https://app.soma.lv/*
 // @run-at       document-start
 // @grant        none
@@ -11,33 +11,32 @@
 (function () {
   'use strict';
 
-  // Runs inside the page context so it can hook the page's own fetch / XHR / WebSocket.
   function main() {
     if (window.__somaPanel) return;
     window.__somaPanel = true;
 
-    var questions = {};   // question id -> question object
-    var order = [];       // known question ids, in quiz order
-    var currentId = null; // question currently displayed (from question_times)
+    var questions = {};
+    var order = [];
+    var currentId = null;
     var showLog = false;
     var logLines = [];
     var ui = null;
-    var autoFill = false;   // OFF at page start, never saved
-    var autoSubmit = false; // OFF at page start, never saved (only acts while autoFill is on)
-    var autoNext = false;   // OFF at page start, never saved (only acts while autoFill is on)
-    var turbo = false;      // OFF at page start, never saved (shortens the waits between clicks)
+    var autoFill = false;
+    var autoSubmit = false;
+    var autoNext = false;
+    var turbo = false;
+    var submitWaitOn = false;
+    var submitWaitMs = 400;
 
-    // In turbo mode every wait is cut to a fraction (never below 25 ms).
-    // Drag gestures do not use this: the page needs their normal timing to recognize a drag.
     function T(ms) {
       return turbo ? Math.max(25, Math.round(ms * 0.2)) : ms;
     }
 
-    // Wait after a reordering question's last drag before submitting. Not shortened by turbo,
-    // because the page needs time to settle its new order before the answer is checked.
-    var SUBMIT_AFTER_REORDER_MS = 1500;
+    function submitDelay(fallbackMs) {
+      return submitWaitOn ? submitWaitMs : fallbackMs;
+    }
 
-    // ---------- text helpers ----------
+    var SUBMIT_AFTER_REORDER_MS = 1500;
     var SUB = '₀₁₂₃₄₅₆₇₈₉';
 
     function tex(s) {
@@ -75,7 +74,6 @@
       if (showLog) render();
     }
 
-    // ---------- UI ----------
     function ensureUI() {
       if (ui && document.body && document.body.contains(ui.box)) return ui;
       if (!document.body) return null;
@@ -95,7 +93,14 @@
         '.sq-tgl{flex:1 1 90px;background:#3a3a44;color:#bbb;border:1px solid #555;border-radius:6px;padding:4px 6px;font-size:12px;cursor:pointer}' +
         '.sq-tgl.on{background:#1f6f3a;border-color:#6ee787;color:#fff}' +
         '.sq-tgl.turbo.on{background:#8a5a00;border-color:#ffc857;color:#fff}' +
+        '.sq-tgl.delay.on{background:#1a4e78;border-color:#7ec8ff;color:#fff}' +
         '.sq-tgl.off-dim{opacity:.5}' +
+        '.sq-wait{flex:1 1 100%;display:flex;flex-direction:column;gap:4px}' +
+        '.sq-wait .sq-tgl{flex:none;width:100%}' +
+        '.sq-wait-row{display:none;align-items:center;gap:8px}' +
+        '.sq-wait-row.show{display:flex}' +
+        '.sq-wait-row input[type=range]{flex:1;min-width:0;height:18px;accent-color:#7ec8ff;cursor:pointer}' +
+        '.sq-wait-ms{font-size:11px;min-width:58px;text-align:right;font-variant-numeric:tabular-nums;opacity:.9}' +
         '.sq-meta{font-size:11px;opacity:.6;margin-bottom:4px}' +
         '.sq-q{opacity:.9;margin-bottom:8px}' +
         '.sq-h{font-weight:600;margin:6px 0 2px}' +
@@ -120,10 +125,26 @@
       var subBtn = el('button', 'sq-tgl', '');
       var nextBtn = el('button', 'sq-tgl', '');
       var turboBtn = el('button', 'sq-tgl turbo', '');
+      var waitWrap = el('div', 'sq-wait');
+      var waitBtn = el('button', 'sq-tgl delay', '');
+      var waitRow = el('div', 'sq-wait-row');
+      var waitSlider = document.createElement('input');
+      waitSlider.type = 'range';
+      waitSlider.min = '10';
+      waitSlider.max = '1500';
+      waitSlider.step = '10';
+      waitSlider.value = String(submitWaitMs);
+      waitSlider.setAttribute('aria-label', 'Submit delay in milliseconds');
+      var waitLabel = el('span', 'sq-wait-ms', '');
+      waitRow.appendChild(waitSlider);
+      waitRow.appendChild(waitLabel);
+      waitWrap.appendChild(waitBtn);
+      waitWrap.appendChild(waitRow);
       opts.appendChild(fillBtn);
       opts.appendChild(subBtn);
       opts.appendChild(nextBtn);
       opts.appendChild(turboBtn);
+      opts.appendChild(waitWrap);
 
       head.appendChild(title);
       head.appendChild(count);
@@ -152,7 +173,6 @@
         min.textContent = m ? '+' : '–';
       });
 
-      // dragging (mouse + touch via pointer events)
       var drag = null;
       head.addEventListener('pointerdown', function (e) {
         if (e.target.closest('button')) return;
@@ -185,20 +205,31 @@
         log('auto-submit ' + (autoSubmit ? 'ON' : 'OFF') + (autoSubmit && !autoFill ? ' (needs auto-fill)' : ''));
         syncOpts();
       });
-
       nextBtn.addEventListener('click', function () {
         autoNext = !autoNext;
         log('auto-next ' + (autoNext ? 'ON' : 'OFF') + (autoNext && !autoFill ? ' (needs auto-fill)' : ''));
         syncOpts();
       });
-
       turboBtn.addEventListener('click', function () {
         turbo = !turbo;
         log('turbo ' + (turbo ? 'ON' : 'OFF'));
         syncOpts();
       });
+      waitBtn.addEventListener('click', function () {
+        submitWaitOn = !submitWaitOn;
+        log('submit delay ' + (submitWaitOn ? 'ON ' + submitWaitMs + 'ms' : 'OFF (defaults)'));
+        syncOpts();
+      });
+      waitSlider.addEventListener('input', function () {
+        var n = Math.max(10, Math.min(1500, Math.round(+waitSlider.value / 10) * 10)) || 10;
+        submitWaitMs = n;
+        syncOpts();
+      });
+      waitSlider.addEventListener('change', function () {
+        log('submit delay ' + submitWaitMs + 'ms');
+      });
 
-      ui = { box: box, body: body, count: count, title: title, fillBtn: fillBtn, subBtn: subBtn, nextBtn: nextBtn, turboBtn: turboBtn };
+      ui = { box: box, body: body, count: count, title: title, fillBtn: fillBtn, subBtn: subBtn, nextBtn: nextBtn, turboBtn: turboBtn, waitBtn: waitBtn, waitRow: waitRow, waitSlider: waitSlider, waitLabel: waitLabel };
       syncOpts();
       return ui;
     }
@@ -215,9 +246,15 @@
       ui.turboBtn.classList.toggle('on', turbo);
       ui.subBtn.classList.toggle('off-dim', !autoFill);
       ui.nextBtn.classList.toggle('off-dim', !autoFill);
+      ui.waitBtn.textContent = 'Submit delay: ' + (submitWaitOn ? 'ON' : 'OFF');
+      ui.waitBtn.classList.toggle('on', submitWaitOn);
+      ui.waitRow.classList.toggle('show', submitWaitOn);
+      ui.waitSlider.value = String(submitWaitMs);
+      ui.waitLabel.textContent = submitWaitMs + ' ms';
       ui.title.textContent = 'Quiz info' +
         (autoFill ? ' · auto' + (autoSubmit ? '+submit' : '') + (autoNext ? '+next' : '') : '') +
-        (turbo ? ' · turbo' : '');
+        (turbo ? ' · turbo' : '') +
+        (submitWaitOn ? ' · ' + submitWaitMs + 'ms' : '');
     }
 
     function renderLog(body) {
@@ -272,7 +309,7 @@
             body.appendChild(el('div', 'sq-fb', '   ↳ ' + fmt(a.feedback)));
           }
         });
-      } else if (q.variation === 'open_ended_response') {
+      } else if (q.variation === 'open_ended_response' || q.variation === 'drag_to_text') {
         body.appendChild(el('div', 'sq-h', 'Fill in the blanks:'));
         correct.forEach(function (a, i) {
           body.appendChild(el('div', 'sq-opt sq-ok', '(' + (i + 1) + ') ' + fmt(a.text)));
@@ -284,10 +321,8 @@
           body.appendChild(el('div', 'sq-opt sq-ok', (i + 1) + '. ' + fmt(a.text)));
         });
       } else {
-        // "text" and any other type: show every answer flagged correct
         body.appendChild(el('div', 'sq-h', 'Accepted answer(s):'));
         if (!correct.length && answers.length) {
-          // no "correct" flag present: show raw answers
           answers.forEach(function (a) { body.appendChild(el('div', 'sq-opt', fmt(a.text))); });
         }
         correct.forEach(function (a) {
@@ -301,7 +336,6 @@
       if (showLog) renderLog(body);
     }
 
-    // ---------- data capture ----------
     function isQuestion(o) {
       return o && typeof o === 'object' && !Array.isArray(o) && typeof o.id === 'number' &&
         ((Array.isArray(o.answers) && ('question_content' in o || 'variation' in o)) ||
@@ -322,7 +356,6 @@
       }
     }
 
-    // Some question types (e.g. number-only) may not ship an answers[] list: build one from answer-like fields.
     function normalizeAnswers(q) {
       if (Array.isArray(q.answers) && q.answers.length) return;
       var out = [];
@@ -386,7 +419,6 @@
       return /soma\.lv/.test(url) || url.charAt(0) === '/';
     }
 
-    // fetch hook
     var origFetch = window.fetch;
     if (origFetch) {
       window.fetch = function () {
@@ -413,7 +445,6 @@
       };
     }
 
-    // XHR hook
     var origOpen = XMLHttpRequest.prototype.open;
     var origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function (method, url) {
@@ -437,7 +468,6 @@
       return origSend.apply(this, arguments);
     };
 
-    // WebSocket hook (Soma uses ActionCable channels, e.g. StudentRepeatableQuizzesChannel)
     var OrigWS = window.WebSocket;
     if (OrigWS) {
       var PatchedWS = function (url, protocols) {
@@ -455,11 +485,9 @@
       window.WebSocket = PatchedWS;
     }
 
-    // ---------- auto-fill / auto-submit ----------
-    // Only runs while the "Auto-fill" toggle is ON. Submitting additionally needs "Auto-submit" ON.
-    var auto = { key: null, filledAt: 0, submitted: false, busyUntil: 0, tries: 0, ordering: false, orderFail: null, filling: false, wbFail: null, cnFail: null }; // state of the question already handled
-    var seen = { sig: null, since: 0 };                      // waits until the DOM has settled
-    var nextState = { seenKey: null, since: 0, clicked: null }; // one click per feedback screen
+    var auto = { key: null, filledAt: 0, submitted: false, busyUntil: 0, tries: 0, ordering: false, orderFail: null, filling: false, wbFail: null, cnFail: null };
+    var seen = { sig: null, since: 0 };
+    var nextState = { seenKey: null, since: 0, clicked: null };
     var lastWarn = '';
 
     function warnOnce(msg) {
@@ -475,7 +503,6 @@
       return d.length ? d[d.length - 1] : null;
     }
 
-    // Vue ignores plain `.value = x`; use the native setter and fire the events it listens for.
     function setNative(input, value) {
       var proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, value);
@@ -483,7 +510,6 @@
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
-    // true / false for a known answer, null if the input can't be matched to an answer
     function isCorrectInput(inp, answers) {
       var v = String(inp.value), i;
       for (i = 0; i < answers.length; i++) {
@@ -499,7 +525,6 @@
       return null;
     }
 
-    // What the page's own component thinks is selected (the raw input.checked can disagree with it).
     function isSelected(inp) {
       var w = inp.closest('.v-selection-control');
       return w ? w.classList.contains('v-selection-control--dirty') : inp.checked;
@@ -513,7 +538,6 @@
       });
     }
 
-    // Choice inputs carry the answer id as their value, so the question can be identified from the page itself.
     function findByAnswerIds(values) {
       for (var id in questions) {
         var ids = (questions[id].answers || []).map(function (a) { return String(a.id); });
@@ -522,7 +546,6 @@
       return null;
     }
 
-    // Guards against filling the previous/next question while currentId is out of date.
     function sameText(domText, q) {
       var a = norm(domText);
       var b = norm(fmt(q.question_content).replace(/\[p\]\d+\[\/p\]/g, ''));
@@ -530,16 +553,32 @@
       return a === b || b.indexOf(a.slice(0, 10)) >= 0;
     }
 
-    // Answers like "-3|- 3|− 3" are accepted spellings of ONE answer: type only the first.
     function firstVariant(a) {
       var raw = a.text != null ? a.text : (a.value != null ? a.value : a.answer);
       return fmt(raw).split('|')[0].trim();
     }
 
+    function blankNumbers(q, count) {
+      var nums = [], m, re = /\[p\](\d+)\[\/p\]/gi;
+      var html = String(q && q.question_content || '');
+      while ((m = re.exec(html))) nums.push(+m[1]);
+      return nums.length === count ? nums : null;
+    }
+
+    function answerForBlank(q, slotIndex, count) {
+      var correct = (q.answers || []).filter(function (a) { return a.correct; });
+      if (!correct.length) correct = q.answers || [];
+      var nums = blankNumbers(q, count);
+      if (!nums) return correct[slotIndex] || null;
+      var base = Math.min.apply(null, nums) === 0 ? 0 : 1;
+      var idx = nums[slotIndex] - base;
+      return (idx >= 0 && idx < correct.length) ? correct[idx] : (correct[slotIndex] || null);
+    }
+
     function doFill(dlg, q, choices, texts) {
       var answers = q.answers || [];
       var correct = answers.filter(function (a) { return a.correct; });
-      if (!correct.length && !choices.length) correct = answers; // number/text questions with no "correct" flag
+      if (!correct.length && !choices.length) correct = answers;
 
       if (choices.length) {
         var known = 0, todo = [];
@@ -552,11 +591,10 @@
         });
         if (!known) { warnOnce('could not match options to answers for Q' + q.id); return false; }
         if (!correct.length) { warnOnce('Q' + q.id + ' has no answer flagged correct'); return false; }
-        // One click at a time: the page updates its selection list asynchronously, and two clicks
-        // in the same instant make the second overwrite the first (only one box stays ticked).
         var GAP = T(100);
         todo.forEach(function (inp, i) { setTimeout(function () { inp.click(); }, i * GAP); });
-        auto.busyUntil = Date.now() + todo.length * GAP + T(400);
+        var span = submitWaitOn ? Math.max(0, todo.length - 1) * GAP : todo.length * GAP;
+        auto.busyUntil = Date.now() + span + submitDelay(T(400));
         log('auto: filled Q' + q.id + ' (' + q.variation + ', ' + todo.length + ' click' + (todo.length === 1 ? '' : 's') + ')');
         return true;
       }
@@ -569,7 +607,10 @@
       }
       if (!correct.length) { warnOnce('Q' + q.id + ' has no answer flagged correct'); return false; }
       if (blanks) {
-        texts.forEach(function (inp, i) { if (correct[i]) setNative(inp, firstVariant(correct[i])); });
+        texts.forEach(function (inp, i) {
+          var a = answerForBlank(q, i, texts.length);
+          if (a) setNative(inp, firstVariant(a));
+        });
       } else {
         setNative(texts[0], firstVariant(correct[0]));
       }
@@ -579,17 +620,15 @@
 
     function trySubmit(dlg) {
       var btn = dlg.querySelector('.quiz-modal-submit-answer-btn');
-      if (!btn || btn.disabled || btn.classList.contains('disabled')) return; // not enabled (yet)
-      if (!/atbild/i.test(btn.textContent)) return;                          // never click "next question" here
+      if (!btn || btn.disabled || btn.classList.contains('disabled')) return;
+      if (!/atbild/i.test(btn.textContent)) return;
       auto.submitted = true;
       btn.click();
       log('auto: submitted');
     }
 
-    // ---------- reordering questions ----------
     var ORDER_KEYS = ['position', 'correct_position', 'correct_order', 'sort_order', 'order', 'ordinal', 'sequence', 'index', 'rank'];
 
-    // The correct sequence: a numeric position-like field on the answers if there is one, else the order they arrive in.
     function correctOrder(q) {
       var ans = (q.answers || []).slice();
       for (var k = 0; k < ORDER_KEYS.length; k++) {
@@ -606,7 +645,6 @@
       return [].slice.call(dlg.querySelectorAll('.ordered-response .item' + (interactableOnly ? '.interactable' : '')));
     }
 
-    // For every row on screen, the index of the answer it shows (or null if some row can't be matched).
     function mapItems(items, q) {
       var ans = q.answers || [], used = {}, res = [];
       if (!items.length || ans.length < items.length) return null;
@@ -669,9 +707,6 @@
       });
     }
 
-    // Ways of "dragging", because the page's drag code is not known. reorder() uses whichever one moves a row.
-    // Drag timing is never shortened by turbo.
-    // 1) what a desktop browser does for a natively draggable element (press, a few pixels, dragstart, dragover..., drop, dragend)
     async function dragNative(src, dst, x, y0, y1) {
       var dir = y1 < y0 ? -1 : 1;
       press(src, x, y0);
@@ -700,7 +735,6 @@
       release(src, x, y1);
     }
 
-    // 2) a pointer-event drag (long press first, small first moves, movement fields set)
     async function dragPointer(src, dst, x, y0, y1) {
       press(src, x, y0);
       await sleep(450);
@@ -718,7 +752,6 @@
       release(src, x, y1);
     }
 
-    // 3) a touch drag (long press first)
     async function dragTouch(src, dst, x, y0, y1) {
       if (typeof Touch === 'undefined' || typeof TouchEvent === 'undefined') return;
       function ev(type, y, ending) {
@@ -732,11 +765,9 @@
       ev('touchend', y1, true);
     }
 
-    // Moves the rows into the wanted order (answer indices). Returns true when the page shows that order.
     async function reorder(dlg, q) {
       var oldSet = Element.prototype.setPointerCapture, oldRel = Element.prototype.releasePointerCapture;
-      if (ui) ui.box.style.pointerEvents = 'none'; // so our own panel never sits between the "pointer" and the rows
-      // synthetic pointers are not real to the browser; capture calls would throw and abort the page's handler
+      if (ui) ui.box.style.pointerEvents = 'none';
       Element.prototype.setPointerCapture = function () {};
       Element.prototype.releasePointerCapture = function () {};
       try {
@@ -768,7 +799,7 @@
           var after = mapItems(orderItems(dlg, false), q);
           if (after && after.join() === cur.join()) {
             log('auto: ' + names[mode] + ' drag moved nothing');
-            mode++; // nothing moved: try the next kind of drag
+            mode++;
           } else if (mode !== reorder.lastMode) { reorder.lastMode = mode; log('auto: ' + names[mode] + ' drag works'); }
         }
         return false;
@@ -779,7 +810,6 @@
       }
     }
 
-    // names of library-looking properties on the list and its parents (helps to identify the drag library)
     function libHints(dlg) {
       var out = [], n = dlg.querySelector('.ordered-response');
       for (var d = 0; n && d < 4; d++, n = n.parentElement) {
@@ -795,7 +825,7 @@
       if (want.length !== cur.length) { warnOnce('could not work out the order for Q' + q.id); return; }
       var sig = 'ord|' + q.id + '|' + items.length;
       var now = Date.now();
-      if (sig !== seen.sig) { seen.sig = sig; seen.since = now; return; } // wait for the DOM to settle
+      if (sig !== seen.sig) { seen.sig = sig; seen.since = now; return; }
       if (now - seen.since < T(350)) return;
 
       if (cur.join() !== want.join()) {
@@ -807,11 +837,10 @@
         reorder(dlg, q).then(function (ok) {
           auto.ordering = false;
           if (ok) {
-            // the wait before submitting starts from the end of the last drag
             auto.key = sig;
             auto.filledAt = Date.now();
             auto.submitted = false;
-            log('auto: ordered Q' + q.id + ', waiting ' + SUBMIT_AFTER_REORDER_MS + ' ms before submit');
+            log('auto: ordered Q' + q.id + ', waiting ' + submitDelay(SUBMIT_AFTER_REORDER_MS) + ' ms before submit');
           } else {
             auto.orderFail = sig;
             warnOnce('could not drag the rows into order for Q' + q.id + ', do it yourself');
@@ -821,19 +850,24 @@
         });
         return;
       }
-      // the order on screen is the wanted one (reached without a drag this time)
       if (auto.key !== sig) { auto.key = sig; auto.filledAt = now; auto.submitted = false; return; }
-      // after a reorder the wait is fixed (not turbo-shortened); otherwise the normal short wait
-      var submitWait = auto.key === sig && auto.dragged ? SUBMIT_AFTER_REORDER_MS : T(400);
+      var submitWait = submitDelay(auto.dragged ? SUBMIT_AFTER_REORDER_MS : T(400));
       if (autoSubmit && !auto.submitted && now - auto.filledAt > submitWait) trySubmit(dlg);
     }
 
-    // ---------- word bank: select an empty blank, then click the word ----------
     function wbText(e) { return norm(e.textContent); }
+
+    function wordBankPrompt(dlg) {
+      var qtext = dlg.querySelector('.drag-to-text-text');
+      if (!qtext) return '';
+      var clone = qtext.cloneNode(true);
+      clone.querySelectorAll('.drag-to-text-slot').forEach(function (s) { s.remove(); });
+      return clone.textContent;
+    }
 
     function findWordBankQuestion(dlg, slotCount) {
       var bank = [].slice.call(dlg.querySelectorAll('.drag-to-text-bank-item')).map(wbText);
-      var qtext = dlg.querySelector('.drag-to-text-text');
+      var prompt = wordBankPrompt(dlg);
       var ids = Object.keys(questions);
       if (currentId != null && questions[currentId]) ids.unshift(String(currentId));
       for (var i = 0; i < ids.length; i++) {
@@ -842,26 +876,67 @@
         if (ans.filter(function (a) { return a.correct; }).length !== slotCount) continue;
         var pool = ans.map(function (a) { return norm(fmt(a.text)); });
         if (bank.every(function (t) { return pool.indexOf(t) >= 0; }) &&
-            (!qtext || sameText(qtext.textContent, q))) return q;
+            (!prompt || sameText(prompt, q))) return q;
       }
       return null;
     }
 
-    async function fillWordBank(dlg, q, slots) {
-      var correct = (q.answers || []).filter(function (a) { return a.correct; });
-      for (var i = 0; i < slots.length; i++) {
-        if (!autoFill) return false;
-        var slot = slots[i];
-        if (slot.textContent.trim()) continue; // already filled
-        var want = norm(fmt(correct[i].text));
-        var item = [].slice.call(dlg.querySelectorAll('.drag-to-text-bank-item'))
-          .filter(function (b) { return wbText(b) === want; })[0];
-        if (!item) { warnOnce('word "' + want + '" not in bank for Q' + q.id); return false; }
+    function wantedWord(q, slotIndex, count) {
+      var a = answerForBlank(q, slotIndex, count);
+      return a ? norm(fmt(a.text)) : '';
+    }
 
-        slot.click();           // 1) select the empty blank
-        await sleep(T(150));
-        item.click();           // 2) click the word, it goes into the selected blank
+    function bankItemFor(dlg, want) {
+      var items = [].slice.call(dlg.querySelectorAll('.drag-to-text-bank-item'))
+        .filter(function (b) { return wbText(b) === want; });
+      var free = items.filter(function (b) { return !b.classList.contains('used'); });
+      return free[0] || items[0] || null;
+    }
+
+    function wordBankReady(q, slots) {
+      for (var i = 0; i < slots.length; i++) {
+        var want = wantedWord(q, i, slots.length);
+        if (!want || wbText(slots[i]) !== want) return false;
+      }
+      return true;
+    }
+
+    async function fillWordBank(dlg, q, slots) {
+      var nums = blankNumbers(q, slots.length);
+      log('auto: word bank Q' + q.id + ' blank order ' + (nums ? nums.join(',') : '1..' + slots.length));
+      var i, slot, want;
+      for (i = 0; i < slots.length; i++) {
+        if (!autoFill) return false;
+        slot = slots[i];
+        want = wantedWord(q, i, slots.length);
+        if (!want) { warnOnce('no answer for blank ' + (i + 1) + ' on Q' + q.id); return false; }
+        if (slot.textContent.trim() && wbText(slot) !== want) {
+          slot.click();
+          await sleep(T(200));
+        }
+      }
+      for (i = 0; i < slots.length; i++) {
+        if (!autoFill) return false;
+        slot = slots[i];
+        want = wantedWord(q, i, slots.length);
+        if (wbText(slot) === want) continue;
+        if (slot.textContent.trim()) {
+          slot.click();
+          await sleep(T(200));
+        }
+        if (wbText(slot) === want) continue;
+        if (!slot.textContent.trim()) {
+          slot.click();
+          await sleep(T(150));
+        }
+        var item = bankItemFor(dlg, want);
+        if (!item) { warnOnce('word "' + want + '" not in bank for Q' + q.id); return false; }
+        item.click();
         await sleep(T(250));
+        if (wbText(slot) !== want) {
+          warnOnce('could not put the word for blank ' + ((nums && nums[i]) || (i + 1)) + ' on Q' + q.id);
+          return false;
+        }
       }
       return true;
     }
@@ -869,13 +944,15 @@
     function wordBankTick(dlg, slots) {
       var q = findWordBankQuestion(dlg, slots.length);
       if (!q) { warnOnce('no question data matches this word bank yet'); return; }
-      var filled = [].filter.call(slots, function (s) { return s.textContent.trim(); }).length;
-      var sig = 'wb|' + q.id + '|' + slots.length + '|' + filled;
+      var ready = wordBankReady(q, slots);
+      var sig = 'wb|' + q.id + '|' + slots.length + '|' + (ready ? 'ok' : [].map.call(slots, function (s, i) {
+        return wbText(s) || ('_' + i);
+      }).join(','));
       var now = Date.now();
       if (sig !== seen.sig) { seen.sig = sig; seen.since = now; return; }
       if (now - seen.since < T(350)) return;
 
-      if (filled < slots.length) {
+      if (!ready) {
         if (auto.filling || auto.wbFail === sig) return;
         auto.filling = true;
         log('auto: filling word bank Q' + q.id);
@@ -888,13 +965,11 @@
         return;
       }
       if (auto.key !== sig) { auto.key = sig; auto.filledAt = now; auto.submitted = false; return; }
-      if (autoSubmit && !auto.submitted && now - auto.filledAt > T(400)) trySubmit(dlg);
+      if (autoSubmit && !auto.submitted && now - auto.filledAt > submitDelay(T(400))) trySubmit(dlg);
     }
 
-    // ---------- connecting rows: click a left item, then its right partner ----------
     function cnText(e) { return norm(e.textContent); }
 
-    // correct answers as [leftNorm, rightNorm] pairs, split on the "|" separator
     function connectPairs(q) {
       return (q.answers || []).filter(function (a) { return a.correct; }).map(function (a) {
         var parts = fmt(a.text).split('|');
@@ -930,9 +1005,9 @@
         var l = findConnectItem(dlg, 'left', pairs[i][0]);
         var r = findConnectItem(dlg, 'right', pairs[i][1]);
         if (!l || !r) { warnOnce('connect: item not found for Q' + q.id); return false; }
-        l.click();             // 1) pick the left item
+        l.click();
         await sleep(T(150));
-        r.click();             // 2) pick its right partner, they connect
+        r.click();
         await sleep(T(250));
       }
       return true;
@@ -959,10 +1034,9 @@
         });
         return;
       }
-      if (autoSubmit && !auto.submitted && now - auto.filledAt > T(400)) trySubmit(dlg);
+      if (autoSubmit && !auto.submitted && now - auto.filledAt > submitDelay(T(400))) trySubmit(dlg);
     }
 
-    // ---------- math formula answers (<math-field>) ----------
     function mathLatex(a) {
       var raw = String(a.text == null ? '' : a.text);
       var d = new DOMParser().parseFromString(raw, 'text/html');
@@ -1007,10 +1081,9 @@
         auto.key = sig; auto.filledAt = now; auto.submitted = false;
         return;
       }
-      if (autoSubmit && !auto.submitted && now - auto.filledAt > T(400)) trySubmit(dlg);
+      if (autoSubmit && !auto.submitted && now - auto.filledAt > submitDelay(T(400))) trySubmit(dlg);
     }
 
-    // Records what a MANUAL drag on a reordering row looks like (real events only), so the log shows how the page reacts.
     (function () {
       var on = false, counts = {};
       function describe(e) {
@@ -1047,15 +1120,14 @@
       if (!autoFill) return;
       var dlg = activeDialog();
       if (!dlg) return;
-      if (Date.now() < auto.busyUntil) return; // still clicking options one by one
+      if (Date.now() < auto.busyUntil) return;
 
-      // After an answer is submitted the same button reads "Nākamais jautājums" (next question).
       var btn = dlg.querySelector('.quiz-modal-submit-answer-btn');
       var label = btn ? btn.textContent.trim() : '';
       if (/atbild/i.test(label)) {
         nextState.seenKey = null; nextState.clicked = null;
       } else if (btn && !btn.disabled) {
-        auto.orderFail = null; // feedback screen: a later repeat of the same question may be tried again
+        auto.orderFail = null;
         auto.wbFail = null;
         auto.cnFail = null;
       }
@@ -1072,15 +1144,15 @@
         }
       }
 
-      var oitems = orderItems(dlg, true); // reordering question (drag the rows)
+      var oitems = orderItems(dlg, true);
       if (oitems.length) { orderTick(dlg, oitems); return; }
 
-      var wbSlots = dlg.querySelectorAll('.drag-to-text-slot'); // word bank (select blank, then click word)
+      var wbSlots = dlg.querySelectorAll('.drag-to-text-slot');
       if (wbSlots.length) { wordBankTick(dlg, wbSlots); return; }
 
-      if (dlg.querySelector('.connecting-row')) { connectTick(dlg); return; } // connecting rows (left item, then right partner)
+      if (dlg.querySelector('.connecting-row')) { connectTick(dlg); return; }
 
-      var mfs = [].slice.call(dlg.querySelectorAll('math-field')); // math formula answer box
+      var mfs = [].slice.call(dlg.querySelectorAll('math-field'));
       if (mfs.length) { mathTick(dlg, mfs); return; }
 
       var enabled = function (i) { return !i.disabled; };
@@ -1099,31 +1171,33 @@
 
       var sig = q.id + '|' + first.id + '|' + choices.map(function (i) { return i.value; }).join(',') + '|' + texts.length;
       var now = Date.now();
-      if (sig !== seen.sig) { seen.sig = sig; seen.since = now; auto.tries = 0; return; } // wait for the DOM to settle
+      if (sig !== seen.sig) { seen.sig = sig; seen.since = now; auto.tries = 0; return; }
       if (now - seen.since < T(350)) return;
 
       if (auto.key !== sig) {
         if (doFill(dlg, q, choices, texts)) { auto.key = sig; auto.filledAt = now; auto.submitted = false; }
         return;
       }
-      // make sure the page really registered every selection before submitting; fix up if not
       if (choices.length && !auto.submitted && !choicesMatch(q, choices)) {
         if (auto.tries < 3) { auto.tries++; auto.key = null; return; }
         warnOnce('could not select the right options for Q' + q.id + ', not submitting');
         return;
       }
-      if (autoSubmit && !auto.submitted && now - auto.filledAt > T(400)) trySubmit(dlg);
+      if (autoSubmit && !auto.submitted && now - auto.filledAt > submitDelay(T(400))) trySubmit(dlg);
     }
 
-    // The check loop runs every 100 ms so turbo can react quickly; the thresholds above set the real waits.
-    setInterval(function () { try { autoTick(); } catch (e) { warnOnce('error: ' + e.message); } }, 100);
+    function scheduleAuto() {
+      setTimeout(function () {
+        try { autoTick(); } catch (e) { warnOnce('error: ' + e.message); }
+        scheduleAuto();
+      }, submitWaitOn ? 10 : 100);
+    }
+    scheduleAuto();
 
-    // show the panel as soon as the body exists
     function boot() { ensureUI(); render(); }
     if (document.body) boot();
     else document.addEventListener('DOMContentLoaded', boot);
 
-    // SPA safety: re-attach panel if the app wipes it
     setInterval(function () {
       if (ui && document.body && !document.body.contains(ui.box)) { ui = null; render(); }
     }, 2000);
