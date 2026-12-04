@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soma Quiz Info Panel
 // @namespace    soma-quiz-info
-// @version      2.1
+// @version      2.2
 // @description  Shows info about the current Soma quiz question in a minimizable, draggable window, with optional (off by default) auto-fill, auto-submit, auto-next and turbo
 // @match        https://app.soma.lv/*
 // @run-at       document-start
@@ -303,9 +303,9 @@
 
     // ---------- data capture ----------
     function isQuestion(o) {
-      return o && typeof o === 'object' && !Array.isArray(o) &&
-        typeof o.id === 'number' && Array.isArray(o.answers) &&
-        ('question_content' in o || 'variation' in o);
+      return o && typeof o === 'object' && !Array.isArray(o) && typeof o.id === 'number' &&
+        ((Array.isArray(o.answers) && ('question_content' in o || 'variation' in o)) ||
+         ('question_content' in o && 'variation' in o));
     }
 
     function walk(o, depth, found) {
@@ -322,10 +322,31 @@
       }
     }
 
+    // Some question types (e.g. number-only) may not ship an answers[] list: build one from answer-like fields.
+    function normalizeAnswers(q) {
+      if (Array.isArray(q.answers) && q.answers.length) return;
+      var out = [];
+      Object.keys(q).forEach(function (k) {
+        var v = q[k];
+        if (/answer|correct|solution|result|value/i.test(k) && !/feedback|content|count|id$/i.test(k) &&
+            (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '') {
+          out.push({ text: String(v), correct: true, _from: k });
+        }
+      });
+      if (out.length) {
+        q.answers = out;
+        log('Q' + q.id + ' had no answers[]; used: ' + out.map(function (a) { return a._from + '=' + a.text; }).join(', '));
+      } else {
+        q.answers = q.answers || [];
+        log('Q' + q.id + ' no answers[] and no answer-like field. keys: ' + Object.keys(q).join(','));
+      }
+    }
+
     function ingest(found) {
       var uniq = {};
       var list = [];
       found.forEach(function (q) {
+        normalizeAnswers(q);
         if (!uniq[q.id]) { uniq[q.id] = true; list.push(q); }
         questions[q.id] = q;
       });
@@ -509,9 +530,16 @@
       return a === b || b.indexOf(a.slice(0, 10)) >= 0;
     }
 
+    // Answers like "-3|- 3|− 3" are accepted spellings of ONE answer: type only the first.
+    function firstVariant(a) {
+      var raw = a.text != null ? a.text : (a.value != null ? a.value : a.answer);
+      return fmt(raw).split('|')[0].trim();
+    }
+
     function doFill(dlg, q, choices, texts) {
       var answers = q.answers || [];
       var correct = answers.filter(function (a) { return a.correct; });
+      if (!correct.length && !choices.length) correct = answers; // number/text questions with no "correct" flag
 
       if (choices.length) {
         var known = 0, todo = [];
@@ -541,9 +569,9 @@
       }
       if (!correct.length) { warnOnce('Q' + q.id + ' has no answer flagged correct'); return false; }
       if (blanks) {
-        texts.forEach(function (inp, i) { if (correct[i]) setNative(inp, fmt(correct[i].text)); });
+        texts.forEach(function (inp, i) { if (correct[i]) setNative(inp, firstVariant(correct[i])); });
       } else {
-        setNative(texts[0], fmt(correct[0].text));
+        setNative(texts[0], firstVariant(correct[0]));
       }
       log('auto: filled Q' + q.id + ' (' + q.variation + ')');
       return true;
@@ -934,6 +962,54 @@
       if (autoSubmit && !auto.submitted && now - auto.filledAt > T(400)) trySubmit(dlg);
     }
 
+    // ---------- math formula answers (<math-field>) ----------
+    function mathLatex(a) {
+      var raw = String(a.text == null ? '' : a.text);
+      var d = new DOMParser().parseFromString(raw, 'text/html');
+      var f = d.querySelector('.ql-formula');
+      var s = f ? (f.getAttribute('data-value') || '') : d.body.textContent;
+      return s.split('|')[0].trim();
+    }
+
+    function setMath(mf, latex) {
+      try {
+        if (typeof mf.setValue === 'function') mf.setValue(latex);
+        else mf.value = latex;
+      } catch (e) { mf.value = latex; }
+      mf.dispatchEvent(new Event('input', { bubbles: true }));
+      mf.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function mathTick(dlg, mfs) {
+      var q = questions[currentId];
+      if (!q) { warnOnce('question data not captured yet'); return; }
+      var wrap = dlg.querySelector('.quiz-modal-question-content');
+      if (wrap && !sameText(wrap.textContent, q)) {
+        warnOnce('page text does not match Q' + q.id + ' yet, waiting');
+        return;
+      }
+      var correct = (q.answers || []).filter(function (a) { return a.correct; });
+      if (!correct.length) correct = q.answers || [];
+      if (!correct.length) { warnOnce('Q' + q.id + ' has no answers'); return; }
+
+      var sig = 'mf|' + q.id + '|' + mfs.length;
+      var now = Date.now();
+      if (sig !== seen.sig) { seen.sig = sig; seen.since = now; return; }
+      if (now - seen.since < T(350)) return;
+
+      if (auto.key !== sig) {
+        mfs.forEach(function (mf, i) {
+          if (!correct[i]) return;
+          var latex = mathLatex(correct[i]);
+          log('auto: math Q' + q.id + ' raw=' + JSON.stringify(correct[i].text) + ' -> ' + latex);
+          setMath(mf, latex);
+        });
+        auto.key = sig; auto.filledAt = now; auto.submitted = false;
+        return;
+      }
+      if (autoSubmit && !auto.submitted && now - auto.filledAt > T(400)) trySubmit(dlg);
+    }
+
     // Records what a MANUAL drag on a reordering row looks like (real events only), so the log shows how the page reacts.
     (function () {
       var on = false, counts = {};
@@ -1004,9 +1080,12 @@
 
       if (dlg.querySelector('.connecting-row')) { connectTick(dlg); return; } // connecting rows (left item, then right partner)
 
+      var mfs = [].slice.call(dlg.querySelectorAll('math-field')); // math formula answer box
+      if (mfs.length) { mathTick(dlg, mfs); return; }
+
       var enabled = function (i) { return !i.disabled; };
       var choices = [].slice.call(dlg.querySelectorAll('input[type=radio],input[type=checkbox]')).filter(enabled);
-      var texts = [].slice.call(dlg.querySelectorAll('input[type=text],input:not([type]),textarea')).filter(enabled);
+      var texts = [].slice.call(dlg.querySelectorAll('input[type=text],input[type=number],input[type=tel],input:not([type]),textarea')).filter(enabled);
       var first = choices[0] || texts[0];
       if (!first) {
         seen.sig = null;
