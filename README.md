@@ -58,7 +58,7 @@ The script runs in the page context and hooks the page's `fetch`, `XMLHttpReques
 
 ## Known issues
 
-- Not every question type on soma.lv is covered. Unsupported types show only the panel and must be answered manually.
+- Not every question type on soma.lv is covered. Unsupported types show only the panel and must be answered manually. And can be submitted as problems to the [discord](<https://discord.gg/AZswN4abXT>)
 - Matching depends on the page's exact text. Small differences in formatting can cause "item not found."
 - Site changes can break the script without warning.
 
